@@ -1,0 +1,19 @@
+# Build outputs
+*.exe
+*.o
+*.obj
+*.dll
+*.lib
+*.exp
+*.pdb
+*.ilk
+
+# Logs and local diagnostics
+*.log
+live_diag.log
+
+# Temporary / editor files
+*.tmp
+*.bak
+.vscode/
+.vs/
