@@ -6,6 +6,7 @@
 // @author          FalcO0O
 // @github          https://github.com/FalcO0O
 // @include         explorer.exe
+// @architecture    x86-64
 // @compilerOptions -luser32 -lgdi32 -lole32 -loleaut32 -luuid -lshell32 -lshcore -ldwmapi
 // ==/WindhawkMod==
 
@@ -208,10 +209,15 @@ struct TrackedFrame {
     IUnknown* dataView;  // AddRef'd raw ISwitchItemDataView* ABI pointer
 };
 
+EXTERN_C IMAGE_DOS_HEADER __ImageBase;
+#define HINST_THISCOMPONENT (reinterpret_cast<HINSTANCE>(&__ImageBase))
+
 static SRWLOCK g_framesLock = SRWLOCK_INIT;
 static std::vector<TrackedFrame> g_trackedFrames;
-static HWND g_refreshHwnd = nullptr;
-static std::atomic<bool> g_twinuiHooked = false;
+static std::atomic<HWND> g_refreshHwnd = nullptr;
+static std::atomic<bool> g_unloading = false;
+static std::atomic<bool> g_twinuiHookAttempted = false;
+static std::atomic<bool> g_twinuiHooksActive = false;
 
 static thread_local bool t_inCreateFiltered = false;
 static thread_local IUnknown* t_lastCreatedView = nullptr;
@@ -343,7 +349,11 @@ static int TaskViewHostCount() {
 
 // twinui.pcshell.dll live refresh (Task View UI thread)
 
+using ReevaluateAll_t = void(WINAPI*)(const void* pThis);
+static ReevaluateAll_t g_reevaluateAllSymbol = nullptr;
+
 static void ReevaluateAllTrackedFrames() {
+    if (!g_reevaluateAllSymbol) return;
     std::vector<IUnknown*> views;
     AcquireSRWLockShared(&g_framesLock);
     views.reserve(g_trackedFrames.size());
@@ -356,14 +366,9 @@ static void ReevaluateAllTrackedFrames() {
     ReleaseSRWLockShared(&g_framesLock);
 
     for (IUnknown* view : views) {
-        // ISwitchItemDataView::ReevaluateAll() is vtable slot 9 (offset +72 bytes)
-        void** vtbl = *reinterpret_cast<void***>(view);
-        if (vtbl && vtbl[9]) {
-            using ReevaluateAllRaw_t = HRESULT(STDMETHODCALLTYPE*)(void* pThis);
-            auto fn = reinterpret_cast<ReevaluateAllRaw_t>(vtbl[9]);
-            HRESULT hr = fn(view);
-            Wh_Log(L"ReevaluateAll view=%p hr=0x%08lX", view, static_cast<unsigned long>(hr));
-        }
+        IUnknown* abi = view;  // A projected ISwitchItemDataView is just its ABI pointer.
+        g_reevaluateAllSymbol(&abi);
+        Wh_Log(L"ReevaluateAll view=%p", view);
         view->Release();
     }
 }
@@ -405,28 +410,40 @@ static LRESULT CALLBACK RefreshWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     }
     if (msg == WM_DESTROY) {
         KillTimer(hwnd, kReevaluateTimerId);
+        std::vector<TrackedFrame> leftover;
+        AcquireSRWLockExclusive(&g_framesLock);
+        leftover.swap(g_trackedFrames);
+        ReleaseSRWLockExclusive(&g_framesLock);
+        for (auto& entry : leftover) {
+            if (entry.dataView) entry.dataView->Release();
+        }
+        g_refreshHwnd.store(nullptr);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 static void EnsureRefreshWindowOnCurrentThread() {
-    if (g_refreshHwnd && IsWindow(g_refreshHwnd)) return;
-    HINSTANCE hInst = GetModuleHandleW(nullptr);
-    UnregisterClassW(kRefreshClassName, hInst);
-    WNDCLASSW wc = {};
-    wc.lpfnWndProc = RefreshWndProc;
-    wc.hInstance = hInst;
-    wc.lpszClassName = kRefreshClassName;
-    RegisterClassW(&wc);
-    g_refreshHwnd = CreateWindowExW(0, kRefreshClassName, L"", 0, 0, 0, 0, 0,
-                                    HWND_MESSAGE, nullptr, hInst, nullptr);
+    if (g_unloading.load()) return;
+    HWND existing = g_refreshHwnd.load();
+    if (existing && IsWindow(existing)) return;
+    HWND hwnd = CreateWindowExW(0, kRefreshClassName, L"", 0, 0, 0, 0, 0,
+                                HWND_MESSAGE, nullptr, HINST_THISCOMPONENT, nullptr);
+    if (!hwnd) {
+        Wh_Log(L"Failed to create refresh message window err=%lu", GetLastError());
+        return;
+    }
+    if (g_unloading.load()) {
+        DestroyWindow(hwnd);
+        return;
+    }
+    g_refreshHwnd.store(hwnd);
     Wh_Log(L"Created Task View refresh message window %p on thread %lu",
-           g_refreshHwnd, GetCurrentThreadId());
+           hwnd, GetCurrentThreadId());
 }
 
 static void TriggerLiveTaskViewRefresh() {
-    HWND hwnd = g_refreshHwnd;
+    HWND hwnd = g_refreshHwnd.load();
     if (hwnd && IsWindow(hwnd)) {
         PostMessageW(hwnd, kReevaluateFrames, 0, 0);
     } else {
@@ -440,7 +457,10 @@ static CreateView_t g_createViewOrig = nullptr;
 static void** __fastcall CreateView_Hook(void* pThis, void** outView) {
     void** res = g_createViewOrig(pThis, outView);
     if (t_inCreateFiltered && outView && *outView) {
-        t_lastCreatedView = reinterpret_cast<IUnknown*>(*outView);
+        IUnknown* captured = reinterpret_cast<IUnknown*>(*outView);
+        captured->AddRef();
+        if (t_lastCreatedView) t_lastCreatedView->Release();
+        t_lastCreatedView = captured;
     }
     return res;
 }
@@ -449,9 +469,16 @@ using CreateFilteredItemCollection_t = void(__fastcall*)(void* pThis, void* pDat
 static CreateFilteredItemCollection_t g_createFilteredOrig = nullptr;
 
 static void __fastcall CreateFilteredItemCollection_Hook(void* pThis, void* pDataSource) {
+    if (g_unloading.load()) {
+        g_createFilteredOrig(pThis, pDataSource);
+        return;
+    }
     EnsureRefreshWindowOnCurrentThread();
     t_inCreateFiltered = true;
-    t_lastCreatedView = nullptr;
+    if (t_lastCreatedView) {
+        t_lastCreatedView->Release();
+        t_lastCreatedView = nullptr;
+    }
     g_createFilteredOrig(pThis, pDataSource);
     t_inCreateFiltered = false;
 
@@ -459,7 +486,10 @@ static void __fastcall CreateFilteredItemCollection_Hook(void* pThis, void* pDat
     t_lastCreatedView = nullptr;
 
     if (view) {
-        view->AddRef();
+        if (g_unloading.load()) {
+            view->Release();
+            return;
+        }
         AcquireSRWLockExclusive(&g_framesLock);
         bool updated = false;
         for (auto& entry : g_trackedFrames) {
@@ -483,8 +513,9 @@ using TaskViewFrameDtor_t = void(__fastcall*)(void* pThis);
 static TaskViewFrameDtor_t g_taskViewFrameDtorOrig = nullptr;
 
 static void __fastcall TaskViewFrameDtor_Hook(void* pThis) {
-    if (g_refreshHwnd && IsWindow(g_refreshHwnd)) {
-        KillTimer(g_refreshHwnd, kReevaluateTimerId);
+    HWND refreshHwnd = g_refreshHwnd.load();
+    if (refreshHwnd && IsWindow(refreshHwnd)) {
+        KillTimer(refreshHwnd, kReevaluateTimerId);
     }
     IUnknown* toRelease = nullptr;
     AcquireSRWLockExclusive(&g_framesLock);
@@ -500,10 +531,10 @@ static void __fastcall TaskViewFrameDtor_Hook(void* pThis) {
     g_taskViewFrameDtorOrig(pThis);
 }
 
-static void* g_reevaluateAllSymbol = nullptr;
-
 static bool HookTwinuiModule(HMODULE twinuiMod) {
-    if (!twinuiMod || g_twinuiHooked.exchange(true)) return g_twinuiHooked.load();
+    if (!twinuiMod || g_twinuiHookAttempted.exchange(true)) {
+        return g_twinuiHooksActive.load();
+    }
 
     // twinui.pcshell.dll
     WindhawkUtils::SYMBOL_HOOK hooks[] = {
@@ -533,17 +564,15 @@ static bool HookTwinuiModule(HMODULE twinuiMod) {
                 LR"(public: __cdecl winrt::impl::consume_Windows_Internal_ComposableShell_Multitasking_ISwitchItemDataView<struct winrt::Windows::Internal::ComposableShell::Multitasking::ISwitchItemDataView>::ReevaluateAll(void)const )",
             },
             &g_reevaluateAllSymbol,
-            nullptr,
-            true,
         },
     };
 
     if (!WindhawkUtils::HookSymbols(twinuiMod, hooks, ARRAYSIZE(hooks))) {
         Wh_Log(L"Failed to hook twinui.pcshell.dll symbols; live refresh disabled");
-        g_twinuiHooked = false;
         return false;
     }
 
+    g_twinuiHooksActive.store(true);
     Wh_Log(L"twinui.pcshell.dll hooked via HookSymbols (reevaluateSym=%p)", g_reevaluateAllSymbol);
     return true;
 }
@@ -552,7 +581,7 @@ using LoadLibraryExW_t = HMODULE(WINAPI*)(LPCWSTR lpLibFileName, HANDLE hFile, D
 static LoadLibraryExW_t g_loadLibraryExWOrig = nullptr;
 
 static void EnsureTwinuiHookedLate() {
-    if (g_twinuiHooked.load()) return;
+    if (g_twinuiHookAttempted.load()) return;
     HMODULE mod = GetModuleHandleW(L"twinui.pcshell.dll");
     if (mod && HookTwinuiModule(mod)) {
         Wh_ApplyHookOperations();
@@ -561,7 +590,7 @@ static void EnsureTwinuiHookedLate() {
 
 static HMODULE WINAPI LoadLibraryExW_Hook(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags) {
     HMODULE mod = g_loadLibraryExWOrig(lpLibFileName, hFile, dwFlags);
-    if (mod && !g_twinuiHooked.load() && lpLibFileName) {
+    if (mod && !g_twinuiHookAttempted.load() && lpLibFileName) {
         const WCHAR* slash = wcsrchr(lpLibFileName, L'\\');
         const WCHAR* name = slash ? slash + 1 : lpLibFileName;
         if (lstrcmpiW(name, L"twinui.pcshell.dll") == 0 &&
@@ -947,7 +976,8 @@ static void ApplyAfterMove(LONG sequence) {
 
     if (mode == 0) {
         // Live in-place refresh via twinui.pcshell.dll hooks
-        if (g_twinuiHooked.load() && g_refreshHwnd && IsWindow(g_refreshHwnd)) {
+        HWND refreshHwnd = g_refreshHwnd.load();
+        if (g_twinuiHooksActive.load() && refreshHwnd && IsWindow(refreshHwnd)) {
             TriggerLiveTaskViewRefresh();
             return;
         }
@@ -1029,12 +1059,13 @@ static bool TryMoveViaElevatedHelper(const MoveRequest& req, LONG tx, LONG ty, L
     StringCchPrintfW(pipeName, ARRAYSIZE(pipeName),
                      L"\\\\.\\pipe\\TaskViewLiveMoveHelper_%lu", sessionId);
 
+    const DWORD pipeFlags = FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
     HANDLE pipe = CreateFileW(pipeName, GENERIC_READ | GENERIC_WRITE, 0,
-                              nullptr, OPEN_EXISTING, 0, nullptr);
+                              nullptr, OPEN_EXISTING, pipeFlags, nullptr);
     if (pipe == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY) {
         if (WaitNamedPipeW(pipeName, 120)) {
             pipe = CreateFileW(pipeName, GENERIC_READ | GENERIC_WRITE, 0,
-                               nullptr, OPEN_EXISTING, 0, nullptr);
+                               nullptr, OPEN_EXISTING, pipeFlags, nullptr);
         }
     }
     if (pipe == INVALID_HANDLE_VALUE) {
@@ -1059,7 +1090,23 @@ static bool TryMoveViaElevatedHelper(const MoveRequest& req, LONG tx, LONG ty, L
 
     MoveElevatedResponse resp = {};
     DWORD bytesRead = 0;
-    BOOL ok = TransactNamedPipe(pipe, &msg, sizeof(msg), &resp, sizeof(resp), &bytesRead, nullptr);
+    OVERLAPPED ov = {};
+    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ov.hEvent) {
+        CloseHandle(pipe);
+        Wh_Log(L"HELPER #%ld event failed err=%lu", req.sequence, GetLastError());
+        return false;
+    }
+    BOOL ok = TransactNamedPipe(pipe, &msg, sizeof(msg), &resp, sizeof(resp), nullptr, &ov);
+    if (!ok && GetLastError() == ERROR_IO_PENDING) {
+        if (WaitForSingleObject(ov.hEvent, 1000) != WAIT_OBJECT_0) {
+            CancelIoEx(pipe, &ov);
+        }
+        ok = GetOverlappedResult(pipe, &ov, &bytesRead, TRUE);
+    } else if (ok) {
+        ok = GetOverlappedResult(pipe, &ov, &bytesRead, FALSE);
+    }
+    CloseHandle(ov.hEvent);
     CloseHandle(pipe);
 
     if (!ok || bytesRead != sizeof(resp) ||
@@ -1524,8 +1571,10 @@ static LRESULT CALLBACK MouseHook(int code, WPARAM msg, LPARAM param) {
                     }
                     // If live refresh hooks are active, cancel drag capture on the Task View UI thread
                     // and swallow WM_LBUTTONUP so Task View stays open on drop.
-                    if (g_refreshMode == 0 && g_refreshHwnd && IsWindow(g_refreshHwnd)) {
-                        PostMessageW(g_refreshHwnd, kCancelDrag, 0, 0);
+                    HWND refreshHwnd = g_refreshHwnd.load();
+                    if (g_refreshMode == 0 && g_twinuiHooksActive.load() &&
+                        refreshHwnd && IsWindow(refreshHwnd)) {
+                        PostMessageW(refreshHwnd, kCancelDrag, 0, 0);
                         return 1;
                     }
                 }
@@ -1697,8 +1746,28 @@ static bool StartThreads() {
     return true;
 }
 
+static bool IsShellProcess() {
+    HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!tray) return true;  // Shell still starting; this is the primary explorer.exe
+    DWORD pid = 0;
+    GetWindowThreadProcessId(tray, &pid);
+    return pid == GetCurrentProcessId();
+}
+
 BOOL Wh_ModInit() {
+    if (!IsShellProcess()) return FALSE;
+
+    g_unloading.store(false);
     LoadSettings();
+
+    WNDCLASSW wc = {};
+    wc.lpfnWndProc = RefreshWndProc;
+    wc.hInstance = HINST_THISCOMPONENT;
+    wc.lpszClassName = kRefreshClassName;
+    if (!RegisterClassW(&wc)) {
+        Wh_Log(L"Failed to register refresh window class err=%lu", GetLastError());
+        return FALSE;
+    }
 
     if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
         g_pGetWindowBand = reinterpret_cast<GetWindowBand_t>(GetProcAddress(user32, "GetWindowBand"));
@@ -1723,7 +1792,11 @@ BOOL Wh_ModInit() {
                            reinterpret_cast<void**>(&g_loadLibraryExWOrig));
     }
 
-    return StartThreads() ? TRUE : FALSE;
+    if (!StartThreads()) {
+        UnregisterClassW(kRefreshClassName, HINST_THISCOMPONENT);
+        return FALSE;
+    }
+    return TRUE;
 }
 
 void Wh_ModSettingsChanged() {
@@ -1731,12 +1804,14 @@ void Wh_ModSettingsChanged() {
 }
 
 void Wh_ModBeforeUninit() {
+    g_unloading.store(true);
     StopThreads();
-    if (g_refreshHwnd && IsWindow(g_refreshHwnd)) {
-        SendMessageTimeoutW(g_refreshHwnd, WM_CLOSE, 0, 0, SMTO_ABORTIFHUNG, 300, nullptr);
-        g_refreshHwnd = nullptr;
+    HWND hwnd = g_refreshHwnd.load();
+    if (hwnd && IsWindow(hwnd)) {
+        SendMessageW(hwnd, WM_CLOSE, 0, 0);  // Blocks until WM_DESTROY releases views on the UI thread.
     }
-    UnregisterClassW(kRefreshClassName, GetModuleHandleW(nullptr));
+    g_refreshHwnd.store(nullptr);
+    UnregisterClassW(kRefreshClassName, HINST_THISCOMPONENT);
 }
 
 void Wh_ModUninit() {
